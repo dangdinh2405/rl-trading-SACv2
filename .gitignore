@@ -1,0 +1,6 @@
+**/__pycache__
+**/data
+**/models/checkpoints
+**/models/logs
+**.md
+**/VN30
