@@ -55,6 +55,32 @@ def preprocess_stock_data(df: pd.DataFrame, add_indicators: bool = True) -> pd.D
         Preprocessed DataFrame
     """
     df = df.copy()
+    print(f"  Before cleaning: {len(df)} rows")
+
+    # Remove zero/negative prices
+    ohlcv_cols = ['open', 'high', 'low', 'close']
+    for col in ohlcv_cols:
+        if col in df.columns:
+            bad_rows = (df[col] <= 0).sum()
+            if bad_rows > 0:
+                print(f"  Warning: Removing {bad_rows} rows with invalid {col}")
+                df = df[df[col] > 0]
+
+    # Remove zero/negative volume
+    if 'volume' in df.columns:
+        bad_vol = (df['volume'] < 0).sum()
+        if bad_vol > 0:
+            print(f"  Warning: Removing {bad_vol} rows with negative volume")
+            df = df[df['volume'] >= 0]
+
+    # Remove NaN/Inf values in OHLCV
+    import numpy as np
+    for col in ohlcv_cols + ['volume']:
+        if col in df.columns:
+            df = df[~df[col].isna()]
+            df = df[~np.isinf(df[col])]
+
+    print(f"  After cleaning: {len(df)} rows")
     
     # Add technical indicators
     if add_indicators:
@@ -87,8 +113,9 @@ def normalize_features(df: pd.DataFrame, scaler: MinMaxScaler = None,
     Returns:
         (Normalized DataFrame, Scaler object)
     """
-    # Columns to normalize (exclude time and categorical features)
-    exclude_cols = ['time', 'day_of_week']
+    # Columns to normalize (exclude time, categorical, and PRICES!)
+    # CRITICAL: Don't normalize OHLCV - it destroys price information!
+    exclude_cols = ['time', 'day_of_week', 'open', 'high', 'low', 'close', 'volume']
     numeric_cols = [col for col in df.columns if col not in exclude_cols]
     
     if scaler is None:
@@ -97,9 +124,11 @@ def normalize_features(df: pd.DataFrame, scaler: MinMaxScaler = None,
     df_normalized = df.copy()
     
     if fit:
-        df_normalized[numeric_cols] = scaler.fit_transform(df[numeric_cols])
+        if len(numeric_cols) > 0:  # Only if there are columns to normalize
+            df_normalized[numeric_cols] = scaler.fit_transform(df[numeric_cols])
     else:
-        df_normalized[numeric_cols] = scaler.transform(df[numeric_cols])
+        if len(numeric_cols) > 0:
+            df_normalized[numeric_cols] = scaler.transform(df[numeric_cols])
     
     return df_normalized, scaler
 

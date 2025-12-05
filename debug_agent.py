@@ -1,5 +1,5 @@
 """
-Debug script to check if agent is actually trading
+Debug script with TARGET POSITION action interpretation
 """
 import os
 import sys
@@ -12,107 +12,101 @@ from stable_baselines3 import SAC
 from envs.stock_trading_env import StockTradingEnv
 import config
 
-def check_agent_behavior(model_path='models/checkpoints/sac_trading_100000_steps.zip'):
-    """Check what agent is doing"""
+def debug_single_episode(model, env, verbose=True):
+    """Run one episode with detailed step-by-step output"""
+    obs, info = env.reset()
+    done = False
+    step = 0
+    trades_count = 0
     
-    print("="*60)
-    print("AGENT BEHAVIOR ANALYSIS")
-    print("="*60)
+    print(f"\n{'='*80}")
+    print(f"Starting episode - Symbol: {info['symbol']}")
+    print(f"{'='*80}\n")
+    
+    while not done and step < config.EPISODE_LENGTH:
+        # Get action
+        action, _states = model.predict(obs, deterministic=True)
+        obs, reward, terminated, truncated, info = env.step(action)
+        done = terminated or truncated
+        
+        if verbose and step % 100 == 0:  # Print every 100 steps
+            # Interpret action with TARGET POSITION semantics
+            action_value = action[0]
+            target_equity_ratio = (action_value + 1.0) / 2.0
+            target_equity_pct = target_equity_ratio * 100
+            
+            # Current position
+            current_price = info['current_price']
+            equity = info['portfolio_value']
+            current_equity_value = info['total_shares'] * current_price
+            current_equity_pct = (current_equity_value / equity * 100) if equity > 0 else 0
+            
+            print(f"\n{'='*80}")
+            print(f"Step {step + 1}/{config.EPISODE_LENGTH}")
+            print(f"{'='*80}")
+            print(f"🎯 TARGET POSITION:")
+            print(f"   Action: {action_value:+.3f} → Target {target_equity_pct:.1f}% equity / {100-target_equity_pct:.1f}% cash")
+            print(f"   Current: {current_equity_pct:.1f}% equity / {100-current_equity_pct:.1f}% cash")
+            
+            delta = target_equity_pct - current_equity_pct
+            if abs(delta) < 1:
+                print(f"   Status: ✓ HOLDING (at target)")
+            elif delta > 0:
+                print(f"   Status: → BUYING (+{delta:.1f}% equity needed)")
+            else:
+                print(f"   Status: ← SELLING ({abs(delta):.1f}% equity reduction)")
+            
+            print(f"\n📊 PORTFOLIO:")
+            print(f"   Price: {current_price:.2f} VND")
+            print(f"   Balance: {info['balance']:,.0f} VND")
+            print(f"   Shares: {info['total_shares']} (T+2: {info['t2_sellable']})")
+            print(f"   Value: {equity:,.0f} VND")
+            print(f"   Return: {info['total_return']*100:+.2f}%")
+        step += 1
+    
+    print(f"\n{'='*80}")
+    print(f"EPISODE COMPLETE")
+    print(f"{'='*80}")
+    print(f"Total Steps: {step}")
+    print(f"Final Value: {info['portfolio_value']:,.0f} VND")
+    print(f"Total Return: {info['total_return']*100:+.2f}%")
+    print(f"Trades Executed: {trades_count}")
+    print(f"Total Trade Records: {len(env.trades)}\n")
+    
+    return info['total_return']
+
+def check_agent_behavior(model_path=None):
+    """Check what agent is doing with target position actions"""
+    
+    print("="*80)
+    print("AGENT BEHAVIOR ANALYSIS - TARGET POSITION MODE")
+    print("="*80)
+    
+    # Auto-find latest checkpoint
+    if model_path is None:
+        import glob
+        checkpoints = glob.glob('models/checkpoints/*.zip')
+        if checkpoints:
+            model_path = max(checkpoints, key=os.path.getctime)
+            print(f"✓ Auto-detected: {model_path}\n")
+        else:
+            print("✗ No checkpoints found!")
+            return
     
     # Load model
     try:
         model = SAC.load(model_path)
-        print(f"✓ Loaded model: {model_path}\n")
-    except:
-        print(f"✗ Model not found: {model_path}")
-        print("Training is still running or no checkpoint yet")
+        print(f"✓ Loaded model\n")
+    except Exception as e:
+        print(f"✗ Failed: {e}")
         return
     
-    # Create test environment
+    # Create environment
     env = StockTradingEnv(data_split='val', symbol='MBB')
     
-    # Run 3 episodes
-    for ep in range(3):
-        print(f"\n{'='*60}")
-        print(f"Episode {ep+1}")
-        print(f"{'='*60}")
-        
-        obs, info = env.reset()
-        done = False
-        step = 0
-        
-        actions_hist = []
-        trades_count = {'buy': 0, 'sell': 0, 'hold': 0}
-        
-        while not done and step < 240:
-            # Get action from agent
-            action, _states = model.predict(obs, deterministic=True)
-            action_value = float(action[0])
-            actions_hist.append(action_value)
-            
-            # Categorize action
-            if action_value > 0.01:
-                trades_count['buy'] += 1
-            elif action_value < -0.01:
-                trades_count['sell'] += 1
-            else:
-                trades_count['hold'] += 1
-            
-            obs, reward, terminated, truncated, info = env.step(action)
-            done = terminated or truncated
-            step += 1
-        
-        # Print results
-        print(f"\nSteps: {step}")
-        print(f"Final Portfolio Value: {info['portfolio_value']:,.0f} VND")
-        print(f"Return: {info['total_return']*100:.2f}%")
-        print(f"\nAction Distribution:")
-        print(f"  Buy:  {trades_count['buy']:3d} ({trades_count['buy']/step*100:5.1f}%)")
-        print(f"  Hold: {trades_count['hold']:3d} ({trades_count['hold']/step*100:5.1f}%)")
-        print(f"  Sell: {trades_count['sell']:3d} ({trades_count['sell']/step*100:5.1f}%)")
-        
-        print(f"\nAction Statistics:")
-        print(f"  Mean:   {np.mean(actions_hist):7.4f}")
-        print(f"  Std:    {np.std(actions_hist):7.4f}")
-        print(f"  Min:    {np.min(actions_hist):7.4f}")
-        print(f"  Max:    {np.max(actions_hist):7.4f}")
-        
-        print(f"\nTrades Executed: {len(env.trades)}")
-        if len(env.trades) > 0:
-            print("Sample trades:")
-            for trade in env.trades[:5]:
-                print(f"  {trade}")
-        else:
-            print("  ❌ NO TRADES AT ALL!")
-    
-    print(f"\n{'='*60}")
-    print("DIAGNOSIS")
-    print(f"{'='*60}")
-    
-    if trades_count['hold'] > step * 0.95:
-        print("❌ PROBLEM: Agent is 95%+ HOLDING")
-        print("   Agent learned to do NOTHING!")
-        print("\n   Possible causes:")
-        print("   1. Reward function not incentivizing trades")
-        print("   2. Transaction costs too high")
-        print("   3. Agent risk-averse (learned 'do nothing = safe')")
-        print("\n   Solutions:")
-        print("   - Add exploration bonus")
-        print("   - Reduce transaction costs temporarily")
-        print("   - Add reward shaping (small reward for trading)")
-    else:
-        print("✓ Agent IS trading!")
-        print("  Training is working correctly")
-
+    # Run single detailed episode
+    debug_single_episode(model, env, verbose=True)
 
 if __name__ == '__main__':
-    import glob
-    
-    # Find latest checkpoint
-    checkpoints = glob.glob('models/checkpoints/*.zip')
-    if checkpoints:
-        latest = max(checkpoints, key=os.path.getctime)
-        print(f"Checking latest checkpoint: {latest}\n")
-        check_agent_behavior(latest)
-    else:
-        print("No checkpoints found yet. Train for at least 50k steps.")
+    print("Searching for latest checkpoint...")
+    check_agent_behavior()

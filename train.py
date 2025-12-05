@@ -80,23 +80,44 @@ def train(args):
         print(f"   ⚠️  Training will be slower on CPU")
     
     
-    model = SAC(
-        policy="MlpPolicy",
-        env=train_env,
-        learning_rate=config.SAC_CONFIG['learning_rate'],
-        buffer_size=config.SAC_CONFIG['buffer_size'],
-        batch_size=config.SAC_CONFIG['batch_size'],
-        tau=config.SAC_CONFIG['tau'],
-        gamma=config.SAC_CONFIG['gamma'],
-        train_freq=config.SAC_CONFIG['train_freq'],
-        gradient_steps=config.SAC_CONFIG['gradient_steps'],
-        ent_coef=config.SAC_CONFIG['ent_coef'],
-        target_entropy=config.SAC_CONFIG['target_entropy'],
-        policy_kwargs=config.SAC_CONFIG['policy_kwargs'],
-        tensorboard_log=config.LOG_DIR,
-        device=device,
-        verbose=1
-    )
+    # 4. Create or load SAC model
+    print("\n4. Creating SAC agent...")
+    
+    if args.load:
+        # Load from checkpoint for curriculum continuation
+        print(f"   Loading checkpoint: {args.load}")
+        try:
+            model = SAC.load(
+                args.load,
+                env=train_env,
+                device=device,
+                verbose=1
+            )
+            print(f"   ✓ Checkpoint loaded - continuing from previous stage")
+        except Exception as e:
+            print(f"   ✗ Failed to load: {e}")
+            print(f"   Creating new model instead...")
+            args.load = None
+    
+    if not args.load:
+        # Create new model
+        model = SAC(
+            policy="MlpPolicy",
+            env=train_env,
+            learning_rate=config.SAC_CONFIG['learning_rate'],
+            buffer_size=config.SAC_CONFIG['buffer_size'],
+            batch_size=config.SAC_CONFIG['batch_size'],
+            tau=config.SAC_CONFIG['tau'],
+            gamma=config.SAC_CONFIG['gamma'],
+            train_freq=config.SAC_CONFIG['train_freq'],
+            gradient_steps=config.SAC_CONFIG['gradient_steps'],
+            ent_coef=config.SAC_CONFIG['ent_coef'],
+            target_entropy=config.SAC_CONFIG['target_entropy'],
+            policy_kwargs=config.SAC_CONFIG['policy_kwargs'],
+            tensorboard_log=config.LOG_DIR,
+            device=device,
+            verbose=1
+        )
     
     print(f"   ✓ SAC agent created")
     print(f"   - Policy: MlpPolicy")
@@ -170,6 +191,8 @@ def main():
                        help='Check environment before training')
     parser.add_argument('--cpu-only', action='store_true',
                        help='Force CPU usage (GPU used by default if available)')
+    parser.add_argument('--load', type=str, default=None,
+                       help='Load checkpoint to continue training (for curriculum learning)')
     parser.add_argument('--test-mode', action='store_true',
                        help='Quick test run with 10k steps')
     
