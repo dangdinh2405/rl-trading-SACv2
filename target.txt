@@ -1,0 +1,15 @@
+# Stage 1: Learn alpha
+CURRICULUM_STAGE=1 python train.py --steps 500k
+# Success: val_reward > 0.5
+
+# Stage 2: Learn fees
+CURRICULUM_STAGE=2 python train.py --steps 300k --load stage1_final.zip
+# Success: val_reward > 0.3
+
+# Stage 3: Learn T+2
+CURRICULUM_STAGE=3 python train.py --steps 500k --load stage2_final.zip
+# Success: agent actually trades with T+2
+
+# Stage 4: Full system
+CURRICULUM_STAGE=4 python train.py --steps 1M --load stage3_final.zip
+# Success: Sharpe > 1.5

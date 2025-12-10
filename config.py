@@ -8,7 +8,7 @@ FIXED VERSION - Stable training with progressive difficulty
 # Stage 2: Add fees + turnover penalty  
 # Stage 3: Add T+2 settlement
 # Stage 4: Full system (triple barrier + regime)
-CURRICULUM_STAGE = 1  # SET THIS: 1, 2, 3, or 4
+CURRICULUM_STAGE = 4  # SET THIS: 1, 2, 3, or 4
 
 # Stage-specific feature flags
 if CURRICULUM_STAGE == 1:
@@ -30,7 +30,7 @@ elif CURRICULUM_STAGE == 3:
     USE_TRANSACTION_COST = True
     USE_T_PLUS = True
     USE_TURNOVER_PENALTY = True
-    USE_TRIPLE_BARRIER = False
+    USE_TRIPLE_BARRIER = True
     USE_REGIME_AWARE = False
 else:  # Stage 4
     # Stage 4: Full complexity
@@ -70,7 +70,16 @@ T_PLUS = 2  # T+2 settlement
 # Environment parameters
 INITIAL_BALANCE = 100_000_000  # 100 million VND
 LOOKBACK_WINDOW = 20  # Number of historical candles in observation
-EPISODE_LENGTH = 1200  # 5 trading days (5×240) - Balanced for T+2 & learning!
+
+# Episode length varies by curriculum stage for faster feedback early on
+if CURRICULUM_STAGE == 1:
+    EPISODE_LENGTH = 240   # 1 trading day - fast feedback for Stage 1
+elif CURRICULUM_STAGE == 2:
+    EPISODE_LENGTH = 480   # 2 trading days
+elif CURRICULUM_STAGE == 3:
+    EPISODE_LENGTH = 2400  # 10 trading days - T+2 requires longer episodes
+else:  # Stage 4
+    EPISODE_LENGTH = 4800  # 20 trading days - full complexity needs more time
 
 # Symbol embedding
 EMBEDDING_DIM = 8
@@ -108,29 +117,38 @@ INDICATOR_PERIODS = {
     'bb': (20, 2),
 }
 
-# SAC hyperparameters - FIXED FOR STABILITY
+# ============================================================================
+# SAC HYPERPARAMETERS - STAGE 1 OPTIMIZED
+# ============================================================================
 SAC_CONFIG = {
-    'learning_rate': 1e-4,        # ↓ Reduced for stability
-    'buffer_size': 1_000_000,     # ↓ Back to default
-    'batch_size': 256,            # ↓ Smaller for stability  
-    'tau': 0.02,
-    'gamma': 0.99,
+    'learning_rate': 1e-5,        # ↑ Higher for Stage 1 (simpler task, learn fast)
+    'buffer_size': 1_000_000,
+    'batch_size': 8192,           # Larger batch for stability across stocks
+    'tau': 0.005,                 # Moderate target network update
+    'gamma': 0.98,
     'train_freq': 1,
-    'gradient_steps': 1,
-    'ent_coef': 'auto',  # Balanced exploration/exploitation (was 0.8 - too high!)
+    'gradient_steps': 1,          # ↑ 2 gradient steps for faster learning
+    'learning_starts': 50000,
+    'ent_coef': 'auto_0.3',       # ↑ Higher entropy for exploration (Stage 1)
     'target_entropy': 'auto',
     'policy_kwargs': {
-        'net_arch': [256, 256],   # ↓ Back to default for stability
+        'net_arch': {
+            'pi': [512, 256],     # Policy network for 10 stocks
+            'qf': [512, 512]      # Q-network size
+        },
         'optimizer_kwargs': {
-            'eps': 1e-5,          # ✓ Add for numerical stability
+            'eps': 1e-5,
+            'weight_decay': 1e-3, # Moderate L2 regularization
         }
     }
 }
 
 # Training parameters
-TOTAL_TIMESTEPS = 2_000_000
-EVAL_FREQ = 12000        # Every 10 episodes (10 × 1200)
-CHECKPOINT_FREQ = 12000  # Every 10 episodes
+TOTAL_TIMESTEPS = 10_000_000
+# With SubprocVecEnv: actual_freq = EVAL_FREQ × n_envs
+# So EVAL_FREQ=1500 × 8 envs = 12000 total timesteps between evals
+EVAL_FREQ = 24000      # Per-env freq (total = 1500 × 8 = 12000)
+CHECKPOINT_FREQ = 4800  # Same as eval freq
 N_EVAL_EPISODES = 10
 
 # Data split - MORE VALIDATION to prevent overfitting!

@@ -17,17 +17,40 @@ def debug_single_episode(model, env, verbose=True):
     obs, info = env.reset()
     done = False
     step = 0
-    trades_count = 0
+    
+    # Action statistics
+    buy_count = 0
+    sell_count = 0
+    hold_count = 0
+    total_buy_shares = 0
+    total_sell_shares = 0
     
     print(f"\n{'='*80}")
     print(f"Starting episode - Symbol: {info['symbol']}")
     print(f"{'='*80}\n")
+    
+    prev_shares = info['total_shares']
     
     while not done and step < config.EPISODE_LENGTH:
         # Get action
         action, _states = model.predict(obs, deterministic=True)
         obs, reward, terminated, truncated, info = env.step(action)
         done = terminated or truncated
+        
+        # Track action type
+        current_shares = info['total_shares']
+        shares_diff = current_shares - prev_shares
+        
+        if shares_diff > 0:
+            buy_count += 1
+            total_buy_shares += shares_diff
+        elif shares_diff < 0:
+            sell_count += 1
+            total_sell_shares += abs(shares_diff)
+        else:
+            hold_count += 1
+        
+        prev_shares = current_shares
         
         if verbose and step % 100 == 0:  # Print every 100 steps
             # Interpret action with TARGET POSITION semantics
@@ -70,8 +93,13 @@ def debug_single_episode(model, env, verbose=True):
     print(f"Total Steps: {step}")
     print(f"Final Value: {info['portfolio_value']:,.0f} VND")
     print(f"Total Return: {info['total_return']*100:+.2f}%")
-    print(f"Trades Executed: {trades_count}")
-    print(f"Total Trade Records: {len(env.trades)}\n")
+    
+    print(f"\n📈 ACTION STATISTICS:")
+    print(f"   🟢 BUY:  {buy_count:>4} times ({buy_count/step*100:.1f}%) - Total: {total_buy_shares:,} shares")
+    print(f"   🔴 SELL: {sell_count:>4} times ({sell_count/step*100:.1f}%) - Total: {total_sell_shares:,} shares")
+    print(f"   ⚪ HOLD: {hold_count:>4} times ({hold_count/step*100:.1f}%)")
+    print(f"   📊 Trade Records: {len(env.trades)}")
+    print()
     
     return info['total_return']
 
@@ -85,7 +113,7 @@ def check_agent_behavior(model_path=None):
     # Auto-find latest checkpoint
     if model_path is None:
         import glob
-        checkpoints = glob.glob('models/checkpoints/*.zip')
+        checkpoints = glob.glob('models/checkpoints/best_model.zip')
         if checkpoints:
             model_path = max(checkpoints, key=os.path.getctime)
             print(f"✓ Auto-detected: {model_path}\n")

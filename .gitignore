@@ -2,5 +2,9 @@
 **/data
 **/models/checkpoints
 **/models/logs
-**.md
+# **.md
 **/VN30
+**/V1
+**/V2
+**/V3
+**/V4

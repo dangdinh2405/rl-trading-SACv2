@@ -23,6 +23,7 @@ import config
 from utils.preprocessing import load_processed_data
 from utils.regime_detector import RegimeDetector
 from utils.triple_barrier import TripleBarrier
+from utils.noise_reducer import NoiseReducer
 
 
 class StockTradingEnv(gym.Env):
@@ -127,6 +128,22 @@ class StockTradingEnv(gym.Env):
         self.benchmark_shares = 0   # Buy-and-hold shares
         self.benchmark_initial_value = 0
         
+        # === NEW: Differential Sharpe Ratio (DSR) Tracking ===
+        # Reference: Moody & Saffell (2001) - "Learning to Trade via Direct Reinforcement"
+        self.dsr_eta = 0.01  # EMA decay factor for DSR
+        self.return_ema = 0.0  # Exponential moving average of returns (A)
+        self.return_sq_ema = 0.0  # EMA of squared returns (B)
+        self.returns_history = []  # Store returns for analysis
+        
+        # === NEW: Noise Reducer for Observation ===
+        # Wavelet denoising + EMA smoothing + Multi-scale features
+        self.noise_reducer = NoiseReducer(
+            wavelet='db4',
+            wavelet_level=2,
+            ema_spans=(5, 10, 20),
+            threshold_mode='soft'
+        )
+        
         # Calculate observation space size
         # Symbol embedding (8) + portfolio state (5) + OHLCV lookback (5*20) + indicators (~20) + time (3)
         # We'll determine exact size from data
@@ -183,6 +200,15 @@ class StockTradingEnv(gym.Env):
         self.benchmark_initial_value = self.benchmark_shares * initial_price
         self.benchmark_values = [self.benchmark_initial_value]
         
+        # Reset DSR tracking
+        self.return_ema = 0.0
+        self.return_sq_ema = 0.0
+        self.returns_history = []
+        
+        # === NEW: Peak tracking for Drawdown Penalty ===
+        self.peak_equity = self.initial_balance  # Track highest equity
+        self.max_drawdown = 0.0  # Track max drawdown in episode
+        
         # Detect initial regime
         self.current_regime, self.regime_confidence = self.regime_detector.detect(
             self.current_data,
@@ -224,106 +250,158 @@ class StockTradingEnv(gym.Env):
             self.start_idx + self.current_step
         )
         
-        # Calculate excess return vs benchmark
+        # Calculate portfolio return
         prev_portfolio = self.portfolio_values[-2]
         prev_benchmark = self.benchmark_values[-2]
         
         portfolio_return = (portfolio_value - prev_portfolio) / prev_portfolio if prev_portfolio > 0 else 0
         benchmark_return = (benchmark_value - prev_benchmark) / prev_benchmark if prev_benchmark > 0 else 0
         
-        # Excess return (alpha)
-        excess_return = portfolio_return - benchmark_return
+        # Store return for analysis
+        self.returns_history.append(portfolio_return)
         
-        # === CAREFUL SCALING for SAC ===
-        # base_reward = excess_return * 1000.0  # More conservative scaling
+        # ===== PURE MARK-TO-MARKET REWARD =====
+        # Simple: Reward = Equity change (scaled)
+        # This automatically penalizes BOTH realized AND unrealized losses
+        # No need for separate unrealized penalty - MtM catches everything!
         
-        # CRITICAL: Clip to prevent gradient explosion
-        base_reward = np.clip(excess_return, -0.005, 0.005)  # Max ±5 per step
+        # MtM: Log return scaled for SAC
+        log_return = np.log(1 + portfolio_return + 1e-8)
+        base_reward = np.clip(log_return * 100, -2.0, 2.0)
+        
+        # Track drawdown (for info, not penalty)
+        if portfolio_value > self.peak_equity:
+            self.peak_equity = portfolio_value
+        current_drawdown = (self.peak_equity - portfolio_value) / self.peak_equity
+        self.max_drawdown = max(self.max_drawdown, current_drawdown)
+        
+        # No additional penalties on base reward - pure MtM!
+        # Agent feels the pain of loss immediately through equity change
         
         # Initialize reward
         reward = base_reward
         barrier_status = 'no_position'
-        
-        # Track position changes
-        had_position_before = self.triple_barrier.has_position()
-        has_position_now = self.total_shares > 0
-        
-        # Check if entering/exiting position
-        if not had_position_before and has_position_now:
-            # Entering position
-            self.triple_barrier.enter_position(current_price, self.current_step)
-            self.position_entry_price = current_price
-            self.steps_in_position = 0
-        elif had_position_before and not has_position_now:
-            # Exited position
-            self.triple_barrier.exit_position()
-            self.position_entry_price = None
-            self.steps_in_position = 0
-        
-        # If in position, check triple barriers for bonus/penalty
         barrier_bonus = 0.0
-        if self.triple_barrier.has_position():
-            self.steps_in_position += 1
-            barrier_status, barrier_reward = self.triple_barrier.check_barriers(
-                current_price, 
-                self.current_step
-            )
+        
+        # === TRIPLE BARRIER SYSTEM (Only Stage 3+) ===
+        if self.use_triple_barrier:
+            # Track position changes
+            had_position_before = self.triple_barrier.has_position()
+            has_position_now = self.total_shares > 0
             
-            if barrier_reward is not None:
-                # Barrier hit! Add bonus/penalty (smaller scale)
-                barrier_bonus = barrier_reward * 0.2  # ±2.0 max (was 0.5)
-                
-                # Regime-based scaling
-                if self.current_regime == 'trending' and barrier_reward > 0:
-                    barrier_bonus *= 1.2
-                elif self.current_regime == 'volatile' and barrier_reward > 0:
-                    barrier_bonus *= 1.3
-                elif self.current_regime == 'low_volume':
-                    barrier_bonus *= 0.5
-                
-                # Clip barrier bonus
-                barrier_bonus = np.clip(barrier_bonus, -0.5, 0.5)
-                
-                # Position exited by barrier
+            # Check if entering/exiting position
+            if not had_position_before and has_position_now:
+                # Entering position
+                self.triple_barrier.enter_position(current_price, self.current_step)
+                self.position_entry_price = current_price
+                self.steps_in_position = 0
+            elif had_position_before and not has_position_now:
+                # Exited position
+                self.triple_barrier.exit_position()
                 self.position_entry_price = None
                 self.steps_in_position = 0
+            
+            # If in position, check triple barriers for bonus/penalty
+            if self.triple_barrier.has_position():
+                self.steps_in_position += 1
+                barrier_status, barrier_reward = self.triple_barrier.check_barriers(
+                    current_price, 
+                    self.current_step
+                )
+                
+                if barrier_reward is not None:
+                    # Barrier hit! Add bonus/penalty
+                    barrier_bonus = barrier_reward * 0.2
+                    
+                    # Regime-based scaling (only if regime aware)
+                    if self.use_regime_aware:
+                        if self.current_regime == 'trending' and barrier_reward > 0:
+                            barrier_bonus *= 1.2
+                        elif self.current_regime == 'volatile' and barrier_reward > 0:
+                            barrier_bonus *= 1.3
+                        elif self.current_regime == 'low_volume':
+                            barrier_bonus *= 0.5
+                    
+                    # Clip barrier bonus
+                    barrier_bonus = np.clip(barrier_bonus, -0.5, 0.5)
+                    
+                    # Position exited by barrier
+                    self.position_entry_price = None
+                    self.steps_in_position = 0
         
-        # Opportunity cost: Penalize holding cash in trending market
+        # Opportunity cost: Only enabled in Stage 2+ (when transaction cost is on)
         opportunity_cost = 0.0
-        cash_ratio = self.balance / portfolio_value if portfolio_value > 0 else 1.0
+        if self.use_transaction_cost:  # Stage 2+
+            cash_ratio = self.balance / portfolio_value if portfolio_value > 0 else 1.0
+            # Regime-aware opportunity cost (only if regime aware enabled)
+            if self.use_regime_aware and self.current_regime == 'trending' and cash_ratio > 0.5:
+                opportunity_cost = -0.01 * cash_ratio * self.regime_confidence
+                opportunity_cost = np.clip(opportunity_cost, -0.05, 0.0)
         
-        if self.current_regime == 'trending' and cash_ratio > 0.5:
-            # Small continuous penalty (bounded)
-            opportunity_cost = -0.01 * cash_ratio * self.regime_confidence
-            opportunity_cost = np.clip(opportunity_cost, -0.05, 0.0)  # Max -0.5
-        
-        # === TURNOVER PENALTY (Anti-FOMO) - Curriculum ===
+        # === DYNAMIC TURNOVER PENALTY ===
+        # Low volatility → High penalty (avoid noise trading)
+        # High volatility → Low penalty (catch opportunities)
         turnover_penalty = 0.0
         if self.use_turnover_penalty and shares_traded != 0:
-            # Turnover = (trade value / portfolio value)
             trade_value = abs(shares_traded) * current_price
             turnover = trade_value / portfolio_value if portfolio_value > 0 else 0
             
-            # Penalty scales with turnover magnitude
-            # Small trades (<5% portfolio) = minimal penalty
-            # Large trades (>20% portfolio) = significant penalty
-            base_turnover_penalty = -0.02 * turnover  # -2% per 100% turnover
+            # Calculate recent volatility from returns history
+            if len(self.returns_history) >= 20:
+                recent_returns = self.returns_history[-20:]
+                recent_volatility = np.std(recent_returns) * np.sqrt(240)  # Annualized
+            else:
+                recent_volatility = 0.01  # Default low volatility
             
-            # Adjust by regime - allow more turnover in trending markets
-            if self.current_regime == 'trending':
-                turnover_multiplier = 0.5  # Reduce penalty in trends
-            elif self.current_regime == 'volatile':
-                turnover_multiplier = 1.5  # Increase penalty in volatility
-            elif self.current_regime == 'low_volume':
-                turnover_multiplier = 2.0  # Heavy penalty in low volume
-            else:  # sideways
-                turnover_multiplier = 1.0
+            # Dynamic penalty: inverse relationship with volatility
+            # Volatility < 1% (low) → penalty = -0.02 (high)
+            # Volatility > 3% (high) → penalty = -0.003 (low)
+            volatility_factor = np.clip(recent_volatility, 0.005, 0.05)
+            dynamic_penalty_rate = 0.0001 / volatility_factor  # Inverse relationship
+            dynamic_penalty_rate = np.clip(dynamic_penalty_rate, 0.003, 0.02)
+            
+            base_turnover_penalty = -dynamic_penalty_rate * turnover
+            
+            # Regime-aware multiplier (only if regime aware enabled)
+            if self.use_regime_aware:
+                if self.current_regime == 'trending':
+                    turnover_multiplier = 0.5  # Allow more trading in trends
+                elif self.current_regime == 'volatile':
+                    turnover_multiplier = 0.7  # Also allow trading in volatile markets
+                elif self.current_regime == 'low_volume':
+                    turnover_multiplier = 2.0  # Penalize in low volume
+                else:
+                    turnover_multiplier = 1.0
+            else:
+                turnover_multiplier = 1.0  # No regime adjustment
             
             turnover_penalty = base_turnover_penalty * turnover_multiplier
-            turnover_penalty = np.clip(turnover_penalty, -0.1, 0.0)  # Max -0.1
+            turnover_penalty = np.clip(turnover_penalty, -0.1, 0.0)
+        
+        # === PROFITABLE TRADE BONUS ===
+        # Only reward SELL when it's profitable (not random trading)
+        trade_bonus = 0.0
+        if shares_traded < 0:  # SELL
+            # Calculate unrealized PnL for this check
+            if hasattr(self, 'position_entry_price') and self.position_entry_price and self.position_entry_price > 0:
+                sell_pnl = (current_price - self.position_entry_price) / self.position_entry_price
+            else:
+                sell_pnl = 0.0
+            
+            # Only bonus if selling at profit
+            if sell_pnl > 0:
+                # Reward proportional to profit captured
+                trade_bonus = 0.05 * min(sell_pnl, 0.02)  # Cap at 2% profit
+            # No bonus (but no penalty) for selling at loss - let base_reward handle that
+        
+        # === MINIMUM FEE PENALTY ===
+        # Fixed penalty for any trade (encourages meaningful trades only)
+        min_fee_penalty = 0.0
+        if shares_traded != 0:
+            min_fee_penalty = -0.01  # Fixed cost for any trade
         
         # Final reward composition (all components bounded)
-        reward = base_reward + barrier_bonus + opportunity_cost + turnover_penalty
+        reward = base_reward + barrier_bonus + opportunity_cost + turnover_penalty + trade_bonus + min_fee_penalty
         
         # Final safety clip (should not trigger if components are bounded)
         reward = np.clip(reward, -10.0, 10.0)  # Absolute max ±10 per step
@@ -334,10 +412,16 @@ class StockTradingEnv(gym.Env):
         
         # Check termination
         terminated = self.current_step >= self.episode_length
-        truncated = portfolio_value <= 0  # Bankruptcy
         
-        # NO MORE PENALTIES - Let pure PnL and exploration guide!
-        # Agent was getting stuck preferring -0.1 penalty over trying to trade
+        # === EARLY TERMINATION: Survival Rule ===
+        # "If you let account drop 15%, you're dead."
+        # Clear lesson instead of gradual penalties
+        MAX_DRAWDOWN_LIMIT = 0.15  # 15% max drawdown
+        if current_drawdown >= MAX_DRAWDOWN_LIMIT:
+            terminated = True
+            reward = -10.0  # Strong negative reward for "dying"
+        
+        truncated = portfolio_value <= 0  # Bankruptcy
         
         observation = self._get_observation()
         info = self._get_info()
@@ -348,12 +432,16 @@ class StockTradingEnv(gym.Env):
         info['barrier_status'] = barrier_status
         info['steps_in_position'] = self.steps_in_position
         info['reward_components'] = {
-            'excess_return': base_reward,
+            'mtm_return': base_reward,  # Pure MtM reward
             'barrier_bonus': barrier_bonus,
             'opportunity_cost': opportunity_cost,
             'turnover_penalty': turnover_penalty,
+            'trade_bonus': trade_bonus,
+            'min_fee_penalty': min_fee_penalty,
             'total': reward
         }
+        info['max_drawdown'] = self.max_drawdown
+        info['current_drawdown'] = current_drawdown
         
         return observation, reward, terminated, truncated, info
     
@@ -393,9 +481,11 @@ class StockTradingEnv(gym.Env):
             position_ratio,          # How much invested (0-1)
             unrealized_pnl,          # Current position P&L
             total_return,            # Overall performance
-            self.t2_shares / 1000.0,  # T+2 tracking
-            sum(self.t1_shares.values()) / 1000.0,
-            sum(self.t0_shares.values()) / 1000.0,
+            # T+2 settlement awareness - CRITICAL for knowing when can sell!
+            self.t2_shares / max(self.total_shares, 1),  # Sellable ratio (0-1): what % of holdings can be sold
+            sum(self.t1_shares.values()) / max(self.total_shares, 1),  # T+1 ratio (will be sellable tomorrow)
+            sum(self.t0_shares.values()) / max(self.total_shares, 1),  # T+0 ratio (just bought today)
+            float(self.t2_shares > 0),  # Binary: CAN SELL NOW? (1.0 if yes, 0.0 if no)
         ], dtype=np.float32)
         
         # 4. Triple barrier state
@@ -412,7 +502,7 @@ class StockTradingEnv(gym.Env):
             steps_ratio
         ], dtype=np.float32)
     
-        # 5. Price & Return History (USE RETURNS, NOT ABSOLUTE PRICES!)
+        # 5. Price & Return History with NOISE REDUCTION
         start = max(0, idx - self.lookback_window)
         end = idx
         
@@ -424,45 +514,116 @@ class StockTradingEnv(gym.Env):
         else:
             hist_data = self.current_data.iloc[start:end]
         
-        # Calculate RETURNS
+        # Calculate LOG RETURNS (better for normality and additivity)
+        # log_return = log(P_t / P_{t-1}) = log(P_t) - log(P_{t-1})
         close_prices = hist_data['close'].values
-        returns = np.diff(close_prices, prepend=close_prices[0]) / (close_prices + 1e-8)
+        log_prices = np.log(close_prices + 1e-8)  # Add epsilon to avoid log(0)
+        log_returns = np.diff(log_prices, prepend=log_prices[0])
         
-        # Normalize OHLCV by current price (relative)
-        ohlcv_normalized = hist_data[['open', 'high', 'low', 'close']].values / (current_price + 1e-8)
+        # === PIPELINE: Log Returns → Wavelet Denoise → VecNormalize ===
+        denoised_returns, ema_features, wavelet_features = self.noise_reducer.process_returns(log_returns)
         
-        # Normalize volume
-        volume_mean = hist_data['volume'].mean() + 1e-8
-        volume_normalized = hist_data['volume'].values / volume_mean
+        # Denoise OHLC prices
+        ohlc_cols = ['open', 'high', 'low', 'close']
+        ohlcv_denoised = []
+        for col in ohlc_cols:
+            col_data = hist_data[col].values
+            denoised = self.noise_reducer.wavelet_denoise(col_data)
+            # Normalize by current price
+            normalized = denoised / (current_price + 1e-8)
+            ohlcv_denoised.append(normalized)
+        ohlcv_denoised = np.array(ohlcv_denoised).T  # Shape: (lookback, 4)
         
-        # Combine
+        # Normalize volume with robust scaling
+        volume_data = hist_data['volume'].values
+        volume_normalized = self.noise_reducer.robust_scale(volume_data)
+        
+        # Combine price features (denoised)
         price_features = np.concatenate([
-            returns.flatten(),
-            ohlcv_normalized.flatten(),
-            volume_normalized.flatten()
+            denoised_returns.flatten(),      # Denoised returns
+            ohlcv_denoised.flatten(),        # Denoised & normalized OHLC
+            volume_normalized.flatten()      # Robust-scaled volume
         ]).astype(np.float32)
         
-        # 6. Rolling Statistics (CRITICAL for Markov!)
-        recent_returns = returns[-20:] if len(returns) >= 20 else returns
-        rolling_features = np.array([
-            np.mean(returns[-5:]) if len(returns) >= 5 else 0,   # 5-step avg return
-            np.mean(returns[-10:]) if len(returns) >= 10 else 0,  # 10-step
-            np.mean(returns[-20:]) if len(returns) >= 20 else 0,  # 20-step
-            np.std(recent_returns) if len(recent_returns) > 1 else 0,  # Volatility
-        ], dtype=np.float32)
+        # 6. Multi-Scale Features (from noise reducer)
+        # EMA features at multiple scales + wavelet decomposition features
+        rolling_features = np.concatenate([
+            ema_features,        # EMA at 5, 10, 20 periods (3 dims)
+            wavelet_features,    # Wavelet trend + volatility at scales (4 dims)
+        ]).astype(np.float32)
         
-        # 7. Technical indicators (normalized!)
-        indicator_cols = [col for col in self.current_data.columns 
-                        if col not in ['time', 'open', 'high', 'low', 'close', 'volume',
-                                    'hour', 'minute', 'day_of_week']]
-        current_indicators = self.current_data.iloc[idx][indicator_cols].values.astype(np.float32)
+        # ============ HYBRID APPROACH: INDICATOR PROCESSING ============
+        # Group 2: Indicators - Keep raw/simple scaling (NO Z-score for interpretability)
+        # This provides accurate context with minimal latency
         
-        # Z-score normalization with rolling window
-        if idx >= 20:
-            indicator_history = self.current_data.iloc[idx-20:idx][indicator_cols].values
-            ind_mean = indicator_history.mean(axis=0)
-            ind_std = indicator_history.std(axis=0) + 1e-8
-            current_indicators = (current_indicators - ind_mean) / ind_std
+        indicator_features = []
+        row = self.current_data.iloc[idx]
+        
+        # RSI: Already bounded, divide by 100 → [0, 1]
+        if 'rsi' in self.current_data.columns:
+            rsi = row['rsi'] / 100.0
+            indicator_features.append(np.clip(rsi, 0, 1))
+        
+        # PPO (Percentage Price Oscillator): Divide by 10 → typically [-0.5, 0.5]
+        if 'ppo' in self.current_data.columns:
+            ppo = row['ppo'] / 10.0
+            ppo_signal = row['ppo_signal'] / 10.0
+            ppo_hist = row['ppo_histogram'] / 5.0
+            indicator_features.extend([
+                np.clip(ppo, -1, 1),
+                np.clip(ppo_signal, -1, 1),
+                np.clip(ppo_hist, -1, 1)
+            ])
+        
+        # Bollinger %B: Already in [0, 1] range (can exceed if outside bands)
+        if 'bb_percent_b' in self.current_data.columns:
+            bb_pct_b = np.clip(row['bb_percent_b'], 0, 1)
+            indicator_features.append(bb_pct_b)
+        
+        # ROC: Divide by 100 → typically [-0.1, 0.1]
+        if 'roc' in self.current_data.columns:
+            roc = row['roc'] / 100.0
+            indicator_features.append(np.clip(roc, -1, 1))
+        
+        # SMA/EMA ratios (price relative) - More stable than absolute
+        if 'sma_5' in self.current_data.columns:
+            sma_5_ratio = row['sma_5'] / (current_price + 1e-8) - 1.0
+            sma_10_ratio = row['sma_10'] / (current_price + 1e-8) - 1.0
+            sma_20_ratio = row['sma_20'] / (current_price + 1e-8) - 1.0
+            indicator_features.extend([
+                np.clip(sma_5_ratio * 10, -1, 1),
+                np.clip(sma_10_ratio * 10, -1, 1),
+                np.clip(sma_20_ratio * 10, -1, 1)
+            ])
+        
+        # Volume ratio (current vs MA)
+        if 'volume_ma' in self.current_data.columns:
+            vol_ratio = row['volume'] / (row['volume_ma'] + 1e-8) - 1.0
+            indicator_features.append(np.clip(vol_ratio, -2, 2))
+        
+        # VWAP deviation (price vs VWAP)
+        if 'vwap' in self.current_data.columns:
+            vwap_dev = (current_price - row['vwap']) / (row['vwap'] + 1e-8)
+            indicator_features.append(np.clip(vwap_dev * 10, -1, 1))
+        
+        # === MULTI-TIMEFRAME CONTEXT ===
+        # Higher timeframe RSI (already scaled to 0-100)
+        if 'rsi_5m' in self.current_data.columns:
+            rsi_5m = row['rsi_5m'] / 100.0
+            indicator_features.append(np.clip(rsi_5m, 0, 1))
+        
+        if 'rsi_15m' in self.current_data.columns:
+            rsi_15m = row['rsi_15m'] / 100.0
+            indicator_features.append(np.clip(rsi_15m, 0, 1))
+        
+        # Higher timeframe trend direction (-1 = down, +1 = up)
+        if 'trend_5m' in self.current_data.columns:
+            indicator_features.append(float(row['trend_5m']))
+        
+        if 'trend_15m' in self.current_data.columns:
+            indicator_features.append(float(row['trend_15m']))
+        
+        current_indicators = np.array(indicator_features, dtype=np.float32)
         
         # 8. Cyclic Time Features
         hour = self.current_data.iloc[idx]['hour']
@@ -482,10 +643,10 @@ class StockTradingEnv(gym.Env):
             symbol_onehot,         # 10 dims
             regime_onehot,         # 4 dims  
             regime_features,       # 1 dim
-            portfolio_state,       # 7 dims (enhanced!)
+            portfolio_state,       # 7 dims
             barrier_state,         # 3 dims
-            price_features,        # returns + normalized OHLCV + volume
-            rolling_features,      # 4 dims
+            price_features,        # denoised returns + OHLC + volume (lookback * 6)
+            rolling_features,      # 7 dims (3 EMA + 4 wavelet multi-scale)
             current_indicators,    # ~20 dims (normalized)
             time_features,         # 4 dims (cyclic)
         ])
@@ -501,25 +662,30 @@ class StockTradingEnv(gym.Env):
         return float(self.current_data.iloc[idx]['close'])
     
     def _update_t_plus_2(self):
-        """Update T+2 buckets - move shares through settlement pipeline"""
+        """Update T+2 buckets - move shares through settlement pipeline
+        
+        CRITICAL: Must process in order T1→T2 THEN T0→T1 to avoid losing shares!
+        """
         # Check if we've moved to a new day (every ~240 minutes)
         if self.current_step > 0 and self.current_step % config.MINUTES_PER_DAY == 0:
             self.current_date_idx += 1
             
             # Move shares through settlement pipeline
-            # Shares bought on day X become sellable on day X+2
+            # IMPORTANT: Process in reverse order (T1→T2 first, then T0→T1)
             
-            # 1. Move T+1 shares (bought yesterday) to T+2 (sellable today)
-            buydate_for_t2 = self.current_date_idx - 2  # Bought 2 days ago
-            if buydate_for_t2 >= 0 and buydate_for_t2 in self.t1_shares:
+            # 1. FIRST: Move T+1 shares to T+2 (sellable)
+            # Shares bought on (current_date - 2) are now sellable
+            buydate_for_t2 = self.current_date_idx - 2
+            if buydate_for_t2 in self.t1_shares:
                 self.t2_shares += self.t1_shares[buydate_for_t2]
-                del self.t1_shares[buydate_for_t2]  # Clean up
+                del self.t1_shares[buydate_for_t2]
             
-            # 2. Move T+0 shares (bought day before yesterday) to T+1
-            buydate_for_t1 = self.current_date_idx - 1  # Bought 1 day ago  
-            if buydate_for_t1 >= 0 and buydate_for_t1 in self.t0_shares:
+            # 2. THEN: Move T+0 shares to T+1
+            # Shares bought yesterday move to T+1 bucket
+            buydate_for_t1 = self.current_date_idx - 1
+            if buydate_for_t1 in self.t0_shares:
                 self.t1_shares[buydate_for_t1] = self.t0_shares[buydate_for_t1]
-                del self.t0_shares[buydate_for_t1]  # Clean up
+                del self.t0_shares[buydate_for_t1]
     
     def _execute_trade(self, action_value: float, current_price: float) -> int:
         """
@@ -562,24 +728,35 @@ class StockTradingEnv(gym.Env):
         # Calculate SHARES TO TRADE
         shares_delta = target_shares - self.total_shares
         
-        # Ignore tiny adjustments (less than 1% of portfolio)
-        min_trade_value = portfolio_value * 0.01
-        min_trade_shares = max(1, int(min_trade_value / current_price))
+        # === TRADE VALUE THRESHOLD ===
+        # Don't trade if value < 1% of portfolio (prevents spam)
+        MIN_TRADE_PCT = 0.01  # 1%
+        proposed_trade_value = abs(shares_delta) * current_price
+        if proposed_trade_value < portfolio_value * MIN_TRADE_PCT:
+            return 0  # Trade too small, skip
         
-        if abs(shares_delta) < min_trade_shares:
+        # Vietnam stock market: Must trade in lots of 100 shares
+        LOT_SIZE = 100
+        
+        # Round to nearest lot (floor for safety)
+        shares_delta_lots = (shares_delta // LOT_SIZE) * LOT_SIZE
+        
+        # Minimum trade is 1 lot (100 shares)
+        if abs(shares_delta_lots) < LOT_SIZE:
             return 0  # Position close enough to target
         
         # Execute BUY or SELL to reach target
-        if shares_delta > 0:  # Need to BUY
+        if shares_delta_lots > 0:  # Need to BUY
             # Check if we have enough cash
-            cost = shares_delta * current_price * (1 + self.transaction_cost)
+            cost = shares_delta_lots * current_price * (1 + self.transaction_cost)
             
             if cost <= self.balance:
                 # Can afford full rebalance
-                shares_to_buy = shares_delta
+                shares_to_buy = shares_delta_lots
             else:
-                # Can only afford partial
-                shares_to_buy = int(self.balance / (current_price * (1 + self.transaction_cost)))
+                # Can only afford partial - round down to lot size
+                max_shares = int(self.balance / (current_price * (1 + self.transaction_cost)))
+                shares_to_buy = (max_shares // LOT_SIZE) * LOT_SIZE
             
             if shares_to_buy > 0:
                 actual_cost = shares_to_buy * current_price * (1 + self.transaction_cost)
@@ -599,18 +776,27 @@ class StockTradingEnv(gym.Env):
                     'target_ratio': target_equity_ratio
                 })
         
-        elif shares_delta < 0:  # Need to SELL
-            shares_to_sell = abs(shares_delta)
+        elif shares_delta_lots < 0:  # Need to SELL
+            shares_to_sell = abs(shares_delta_lots)  # Already rounded to lot size
             
-            # Can only sell T+2 shares (already settled)
-            max_sellable = self.t2_shares
-            shares_to_sell = min(shares_to_sell, max_sellable)
+            # T+2 rule: Can only sell settled shares
+            if self.use_t_plus:
+                max_sellable = self.t2_shares
+            else:
+                max_sellable = self.total_shares
+            
+            # Round max_sellable down to lot size and take minimum
+            max_sellable_lots = (max_sellable // LOT_SIZE) * LOT_SIZE
+            shares_to_sell = min(shares_to_sell, max_sellable_lots)
             
             if shares_to_sell > 0:
                 proceeds = shares_to_sell * current_price * (1 - self.transaction_cost)
                 self.balance += proceeds
                 self.total_shares -= shares_to_sell
-                self.t2_shares -= shares_to_sell
+                
+                # Update T+2 bucket only if T+2 is enabled
+                if self.use_t_plus:
+                    self.t2_shares -= shares_to_sell
                 
                 shares_traded = -shares_to_sell
                 self.trades.append({
