@@ -7,7 +7,7 @@
 [![Stable-Baselines3](https://img.shields.io/badge/Framework-SB3-orange.svg)](https://stable-baselines3.readthedocs.io/)
 
 ---
-## :gear: Demo
+## :computer: Demo
 ![](./images/1.png)
 ## ✨ Features
 
