@@ -19,3 +19,9 @@ tensorboard==2.15.1
 scipy==1.11.2
 scikit-learn==1.3.0
 PyWavelets
+
+# Realtime recommendation module
+vnstock>=3.0.0
+flask>=3.0.0
+flask-socketio>=5.0.0
+rich>=13.0.0
